@@ -14,7 +14,7 @@ dataset:
   path: /home/zs/Research3/dataset/
   
   # 序列长度（可调）。12GB 显存建议 24；显存充足可改为 50 或 200
-  sequence_length: 40
+  sequence_length: 6
   
   # 时间连续性：正常间隔约 5ms，允许 3ms 以内偏差 → [2ms, 8ms]
   frame_interval_sec: 0.005
@@ -161,7 +161,7 @@ training:
   limit_train_batches: 1.0
   
   lr_scheduler:
-    use: True
+    use: False
     total_steps: 70000
     pct_start: 0.2
     div_factor: 25
