@@ -30,12 +30,12 @@ dataset:
   depth_key: label
   depth_mask_key: null  # 无单独 mask，从 label 的 isfinite 与范围生成
   
-  # 中心裁剪后分辨率（与 model.backbone.in_res_hw 一致，H/W 可被 8 整除）
-  resolution_hw: [256, 344]
-  center_crop_hw: [256, 344]
-  # patch crop（参考 rpg_e2depth）：训练随机 crop、验证中心 crop，112 可被 8/4 整除
+  # 中心裁剪后分辨率（与 model.backbone.in_res_hw 一致，H/W 可被 16 整除以匹配 4 级 stride2 编码器）
+  resolution_hw: [256, 336]
+  center_crop_hw: [256, 336]
+  # patch crop（参考 rpg_e2depth）：训练随机 crop、验证中心 crop
   # 同一序列内的所有帧共享同一 (y0, x0) 与翻转选择
-  patch_crop_hw: [256, 344]
+  patch_crop_hw: [256, 336]
   normalize_events_nonzero: true
 
   downsample_by_factor_2: False
@@ -95,28 +95,36 @@ dataset:
             max: 1.1
 
 # ----------------------------------------------------------------------------
-# 模型配置（输入 2×256×344，E2DepthConvLSTMUNet 端到端）
+# 模型配置（输入 2×256×336，ConvNeXtConvLSTMUNet 端到端）
 # ----------------------------------------------------------------------------
 model:
   name: depth
 
   backbone:
-    name: E2DepthConvLSTMUNet
+    name: ConvNeXtConvLSTMUNet
     input_channels: 2
     # 与训练/验证实际进入网络的 patch 尺寸一致（dataset.patch_crop_hw）
-    # 注意：测试/推理脚本 (run_depth.py / test.py) 仍按 center_crop_hw=[256,344] 输入，
-    # 若仍想对全分辨率推理，请把 in_res_hw 改回 [256, 344]，模型为全卷积无需重训。
-    in_res_hw: [256, 344]
+    # 注意：测试/推理脚本 (run_depth.py / test.py) 仍按 center_crop_hw=[256,336] 输入，
+    # 若仍想对全分辨率推理，请把 in_res_hw 改回 [256, 336]，模型为全卷积无需重训。
+    in_res_hw: [256, 336]
     use_batchnorm: false
     # stand_convlstm: 标准 3×3 门控卷积；dws_convlstm: 可分离卷积版（同 rnn.DWSConvLSTM2d）
     encoder_lstm_type: stand_convlstm
-    # 与 MobileNet 阶段 chrono 类似，供各 encoder ConvLSTM 使用（可选）
-    T_max_chrono_init_encoder: [4, 8, 16]
+    # 4 级 encoder 的 chrono init T_max（每级一个）
+    T_max_chrono_init_encoder: [4, 8, 16, 32]
     encoder_lstm:
       dws_conv: true
       dws_conv_only_hidden: true
       dws_conv_kernel_size: 3
       drop_cell_update: 0.0
+    # ConvNeXt + ASPP + SE 超参
+    encoder_depths: [2, 2, 3, 3]
+    bottleneck_depth: 2
+    convnext_expansion: 4
+    decoder_expansion: 2
+    se_reduction: 8
+    aspp_rates: [1, 3, 5]
+    aspp_use_global: true
     # 注：以下 composition / si_* / grad_* 字段历史上写在 backbone 下其实不会被读取，
     # 实际生效的是下面 model.loss 段。这里保留仅作可读性参考。
     composition: sigrad_only

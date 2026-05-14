@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-评估脚本：基于 run_depth.py 保存的预测 .npy（米，256x344），
+评估脚本：基于 run_depth.py 保存的预测 .npy（米，256x336），
 对照测试场景 npz 中的 GT，逐帧计算 8 项深度指标后取均值并输出。
 
 指标：Abs Rel、Sq Rel、RMSE、RMSE log、SI log、delta<1.25、delta<1.25^2、delta<1.25^3。
@@ -36,7 +36,7 @@ def _load_gt_and_mask(
     min_depth: float,
     max_depth: float,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """加载 GT 深度（米）与有效 mask；与训练 / 验证一致地 center_crop 到 (256,344)。"""
+    """加载 GT 深度（米）与有效 mask；与训练 / 验证一致地 center_crop 到 (256,336)。"""
     data = np.load(str(npz_path), allow_pickle=True)
     depth_np = np.asarray(data[depth_key], dtype=np.float32)
     finite = np.isfinite(depth_np)

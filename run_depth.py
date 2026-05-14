@@ -3,11 +3,11 @@
 """
 连续推理脚本：在测试场景（dataset/22, dataset/23）上按时间顺序逐帧前向，
 保存：
-  - 每帧深度预测 (.npy, 米, 256x344)
+  - 每帧深度预测 (.npy, 米, 256x336)
   - 每帧 4 张可视化 PNG（事件 / 带 mask 预测 / 全预测 / GT）
   - 整段拼接的 200fps 视频（每一帧把 4 张图按原始分辨率左右横排）
 
-数据预处理与 LiosamSequenceForRandomAccess 完全一致：center_crop (256,344)
+数据预处理与 LiosamSequenceForRandomAccess 完全一致：center_crop (256,336)
 + normalize_events_nonzero。隐藏状态在同一连续片段内向后传递；遇到时间不连续
 （dt 超出 [0.002, 0.008] 秒）或场景切换时清零。
 """
@@ -186,9 +186,9 @@ def main():
     with open(args.config, "r", encoding="utf-8") as f:
         config = yaml.safe_load(f)
 
-    # 推理覆写：训练用 patch_crop_hw=[112,112] 配套的 in_res_hw=[112,112]，
-    # 但推理输入仍为 center_crop_hw=[256,344]。网络全卷积，权重直接复用，
-    # 只需把 input_padder 的目标尺寸改大到能容纳 256x344。
+    # 推理覆写：训练若用了较小 patch_crop_hw 配套的 in_res_hw，
+    # 但推理输入仍为 center_crop_hw=[256,336]。网络全卷积，权重直接复用，
+    # 只需把 input_padder 的目标尺寸改大到能容纳 256x336。
     ds_cfg = config["dataset"]
     center_crop_hw = tuple(int(v) for v in ds_cfg["center_crop_hw"])
     config["model"]["backbone"]["in_res_hw"] = list(center_crop_hw)
