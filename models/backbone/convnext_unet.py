@@ -1,12 +1,32 @@
 """
-ConvNeXt-style U-Net backbone with 4 ConvLSTM encoder stages, ASPP bottleneck,
-SE channel attention, and ConvNeXt-lite decoder. End-to-end depth path identical
-in interface to ``E2DepthConvLSTMUNet`` (`is_end_to_end_depth=True`,
-``forward_depth_and_states(x, prev_states) -> ({"depth_1": sigmoid}, states)``).
+ConvNeXt-style U-Net backbone with unidirectional Temporal Shift Module (TSM)
+inside every residual block. ConvLSTM is fully removed; temporal modelling is
+performed by shifting ``1/fold_div`` of the channels from the previous frame
+into the current frame at the very start of each block's main (non-residual)
+path. ``7/8`` of the channels stay untouched.
+
+The same module supports two execution modes, auto-dispatched by input rank:
+
+* 5D input ``(B, T, C, H, W)``  → *folded* training path. The temporal axis is
+  collapsed into the batch dim for every conv, and TSM ops reshape to 5D to
+  shift along ``T``. The first frame is zero-padded. Output ``predictions``
+  carry the time dim back, ``predictions["depth_1"]`` shape ``(B, T, 1, H, W)``.
+  Returned ``new_states`` is always ``None`` (no recurrent state is needed in
+  folded mode).
+
+* 4D input ``(B, C, H, W)`` + ``prev_states`` → *stateful* online inference
+  path. Each TSM block carries a small ``(B, fold, H, W)`` buffer that holds
+  the previous frame's first ``fold`` channels. On the first call (``prev_states
+  is None``) the buffers are zero-initialised, matching the folded mode's
+  zero-padding for the first frame. Output ``predictions["depth_1"]`` shape
+  ``(B, 1, H, W)`` and ``new_states`` follows the same nested structure.
+
+The two modes are mathematically equivalent given the same channel-aligned
+weights and a sequence fed frame-by-frame with zero state at t=0.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch as th
 import torch.nn as nn
@@ -14,70 +34,128 @@ import torch.nn.functional as F
 
 from data.utils.types import LstmStates
 from models.backbone.base import BaseDetector
-from models.backbone.rnn import DWSConvLSTM2d, StandardConvLSTM2d
 
 
+# ----------------------------------------------------------------------------
+# Helpers
+# ----------------------------------------------------------------------------
 def _ln_2d(channels: int) -> nn.GroupNorm:
     return nn.GroupNorm(1, channels, eps=1e-6)
 
 
-def _build_convlstm(
-    encoder_lstm_type: str,
-    dim: int,
-    lstm_cfg: Dict[str, Any],
-    T_max_chrono_init: Optional[int],
-) -> nn.Module:
-    drop = lstm_cfg.get("drop_cell_update", 0.0)
-    if encoder_lstm_type == "stand_convlstm":
-        return StandardConvLSTM2d(
-            dim=dim,
-            cell_update_dropout=drop,
-            T_max_chrono_init=T_max_chrono_init,
-        )
-    if encoder_lstm_type == "dws_convlstm":
-        return DWSConvLSTM2d(
-            dim=dim,
-            dws_conv=lstm_cfg.get("dws_conv", True),
-            dws_conv_only_hidden=lstm_cfg.get("dws_conv_only_hidden", True),
-            dws_conv_kernel_size=lstm_cfg.get("dws_conv_kernel_size", 3),
-            cell_update_dropout=drop,
-            T_max_chrono_init=T_max_chrono_init,
-        )
-    raise ValueError(
-        "encoder_lstm_type must be 'stand_convlstm' or 'dws_convlstm', "
-        f"got {encoder_lstm_type!r}"
-    )
+# ----------------------------------------------------------------------------
+# TSM core
+# ----------------------------------------------------------------------------
+class TSM2d(nn.Module):
+    """Unidirectional channel-time shift on 2D feature maps.
+
+    The shifted slice always lives at channels ``[0 : C // fold_div)``. Folded
+    mode rolls along ``T`` (zero-pad t=0); stateful mode reads the slice from
+    the previous step's buffer (zeros on the first call) and emits the current
+    step's slice as the new buffer. Channels ``[C // fold_div : C)`` are
+    untouched in both modes.
+    """
+
+    def __init__(self, fold_div: int = 8):
+        super().__init__()
+        self.fold_div = int(fold_div)
+
+    # -- folded (training) --
+    def forward_folded(self, x: th.Tensor, T: int) -> th.Tensor:
+        # x: (B*T, C, H, W) contiguous over time inside the batch dim
+        BT, C, H, W = x.shape
+        fold = C // self.fold_div
+        if fold <= 0 or T <= 1:
+            return x
+        B = BT // T
+        x5 = x.view(B, T, C, H, W)
+        # Allocate the output once, then copy slices: 1 alloc + same-size copy
+        # for the un-shifted part. The shifted slice writes ``T-1`` time slots
+        # plus a zeroed t=0 slot, mirroring stateful behaviour at frame 0.
+        out5 = th.empty_like(x5)
+        out5[:, 0, :fold].zero_()
+        out5[:, 1:, :fold] = x5[:, :-1, :fold]
+        if fold < C:
+            out5[:, :, fold:] = x5[:, :, fold:]
+        return out5.view(BT, C, H, W)
+
+    # -- stateful (online inference) --
+    def forward_stateful(
+        self,
+        x: th.Tensor,
+        prev_state: Optional[th.Tensor],
+    ) -> Tuple[th.Tensor, th.Tensor]:
+        # x: (B, C, H, W); prev_state: (B, fold, H, W) or None
+        B, C, H, W = x.shape
+        fold = C // self.fold_div
+        if fold <= 0:
+            empty = x.new_zeros((B, 0, H, W))
+            return x, empty
+        # The "shift-out" slice we hand to the next step is the current frame's
+        # first ``fold`` channels (matches the folded mode where ``out[t+1, :fold]
+        # = x[t, :fold]``).
+        new_state = x[:, :fold]
+        out = th.empty_like(x)
+        if prev_state is None:
+            out[:, :fold].zero_()
+        else:
+            out[:, :fold] = prev_state
+        if fold < C:
+            out[:, fold:] = x[:, fold:]
+        # Detach is *not* performed here — the per-step graph still needs to
+        # back-prop through state if a caller chooses to keep gradients on.
+        # RNNStates.save_states_and_detach handles cross-batch isolation.
+        return out, new_state.contiguous()
 
 
-class ConvNeXtBlock(nn.Module):
-    """Standard ConvNeXt block: DW7x7 -> LN -> PW(C->expansion*C) -> GELU -> PW(->C) -> residual."""
+# ----------------------------------------------------------------------------
+# ConvNeXt blocks with TSM at the start of the main path
+# ----------------------------------------------------------------------------
+class TSMConvNeXtBlock(nn.Module):
+    """ConvNeXt: TSM -> DW7x7 -> LN -> PW(C->eC) -> GELU -> PW(eC->C) -> residual."""
 
-    def __init__(self, dim: int, expansion: int = 4):
+    def __init__(self, dim: int, expansion: int = 4, fold_div: int = 8):
         super().__init__()
         hidden = dim * expansion
+        self.tsm = TSM2d(fold_div=fold_div)
         self.dwconv = nn.Conv2d(dim, dim, kernel_size=7, padding=3, groups=dim)
         self.norm = _ln_2d(dim)
         self.pw1 = nn.Conv2d(dim, hidden, kernel_size=1)
         self.act = nn.GELU()
         self.pw2 = nn.Conv2d(hidden, dim, kernel_size=1)
 
-    def forward(self, x: th.Tensor) -> th.Tensor:
-        y = self.dwconv(x)
+    def _main(self, y: th.Tensor) -> th.Tensor:
+        y = self.dwconv(y)
         y = self.norm(y)
         y = self.pw1(y)
         y = self.act(y)
         y = self.pw2(y)
+        return y
+
+    def forward_folded(self, x: th.Tensor, T: int) -> th.Tensor:
+        y = self.tsm.forward_folded(x, T)
+        y = self._main(y)
         return x + y
 
+    def forward_stateful(
+        self,
+        x: th.Tensor,
+        prev_state: Optional[th.Tensor],
+    ) -> Tuple[th.Tensor, th.Tensor]:
+        y, new_state = self.tsm.forward_stateful(x, prev_state)
+        y = self._main(y)
+        return x + y, new_state
 
-class ConvNeXtBlockLite(nn.Module):
-    """Decoder ConvNeXt-lite (matches user's D2 spec):
-    DW7x7 -> LN -> GELU -> PW(C->2C) -> GELU -> PW(2C->C) -> LN -> residual.
+
+class TSMConvNeXtBlockLite(nn.Module):
+    """Decoder ConvNeXt-lite: TSM -> DW7x7 -> LN -> GELU -> PW(C->2C) -> GELU
+    -> PW(2C->C) -> LN -> residual.
     """
 
-    def __init__(self, dim: int, expansion: int = 2):
+    def __init__(self, dim: int, expansion: int = 2, fold_div: int = 8):
         super().__init__()
         hidden = dim * expansion
+        self.tsm = TSM2d(fold_div=fold_div)
         self.dwconv = nn.Conv2d(dim, dim, kernel_size=7, padding=3, groups=dim)
         self.norm1 = _ln_2d(dim)
         self.act1 = nn.GELU()
@@ -86,17 +164,34 @@ class ConvNeXtBlockLite(nn.Module):
         self.pw2 = nn.Conv2d(hidden, dim, kernel_size=1)
         self.norm2 = _ln_2d(dim)
 
-    def forward(self, x: th.Tensor) -> th.Tensor:
-        y = self.dwconv(x)
+    def _main(self, y: th.Tensor) -> th.Tensor:
+        y = self.dwconv(y)
         y = self.norm1(y)
         y = self.act1(y)
         y = self.pw1(y)
         y = self.act2(y)
         y = self.pw2(y)
         y = self.norm2(y)
+        return y
+
+    def forward_folded(self, x: th.Tensor, T: int) -> th.Tensor:
+        y = self.tsm.forward_folded(x, T)
+        y = self._main(y)
         return x + y
 
+    def forward_stateful(
+        self,
+        x: th.Tensor,
+        prev_state: Optional[th.Tensor],
+    ) -> Tuple[th.Tensor, th.Tensor]:
+        y, new_state = self.tsm.forward_stateful(x, prev_state)
+        y = self._main(y)
+        return x + y, new_state
 
+
+# ----------------------------------------------------------------------------
+# Auxiliary 2D modules (unchanged — purely per-frame)
+# ----------------------------------------------------------------------------
 class SEBlock(nn.Module):
     def __init__(self, dim: int, reduction: int = 8):
         super().__init__()
@@ -159,8 +254,11 @@ class ASPP(nn.Module):
         return self.fuse(y)
 
 
+# ----------------------------------------------------------------------------
+# Stages
+# ----------------------------------------------------------------------------
 class _EncoderStage(nn.Module):
-    """DownConv 3x3 stride2 -> N x ConvNeXtBlock -> SE -> ConvLSTM."""
+    """DownConv 3x3 stride2 -> N x TSMConvNeXtBlock -> SE."""
 
     def __init__(
         self,
@@ -169,79 +267,108 @@ class _EncoderStage(nn.Module):
         n_blocks: int,
         convnext_expansion: int,
         se_reduction: int,
-        encoder_lstm_type: str,
-        lstm_cfg: Dict[str, Any],
-        T_max_chrono_init: Optional[int],
+        fold_div: int,
     ):
         super().__init__()
         self.down = nn.Conv2d(in_ch, out_ch, kernel_size=3, stride=2, padding=1)
         self.down_norm = _ln_2d(out_ch)
-        self.blocks = nn.Sequential(
-            *[ConvNeXtBlock(out_ch, expansion=convnext_expansion) for _ in range(n_blocks)]
+        self.blocks = nn.ModuleList(
+            [TSMConvNeXtBlock(out_ch, expansion=convnext_expansion, fold_div=fold_div)
+             for _ in range(n_blocks)]
         )
         self.se = SEBlock(out_ch, reduction=se_reduction)
-        self.lstm = _build_convlstm(encoder_lstm_type, out_ch, lstm_cfg, T_max_chrono_init)
 
-    def forward(
-        self,
-        x: th.Tensor,
-        prev_state: Optional[Tuple[th.Tensor, th.Tensor]],
-    ) -> Tuple[th.Tensor, Tuple[th.Tensor, th.Tensor]]:
+    def forward_folded(self, x: th.Tensor, T: int) -> th.Tensor:
         y = self.down(x)
         y = self.down_norm(y)
-        y = self.blocks(y)
+        for blk in self.blocks:
+            y = blk.forward_folded(y, T)
         y = self.se(y)
-        h_t, c_t = self.lstm(y, prev_state)
-        return h_t, (h_t, c_t)
+        return y
+
+    def forward_stateful(
+        self,
+        x: th.Tensor,
+        prev_states: Optional[List[Optional[th.Tensor]]],
+    ) -> Tuple[th.Tensor, List[th.Tensor]]:
+        y = self.down(x)
+        y = self.down_norm(y)
+        new_states: List[th.Tensor] = []
+        for i, blk in enumerate(self.blocks):
+            ps = prev_states[i] if prev_states is not None and i < len(prev_states) else None
+            y, ns = blk.forward_stateful(y, ps)
+            new_states.append(ns)
+        y = self.se(y)
+        return y, new_states
 
 
 class _DecoderStage(nn.Module):
-    """add skip -> bilinear x2 -> 1x1 to out_ch -> ConvNeXtBlockLite."""
+    """add skip -> bilinear x2 -> 1x1 to out_ch -> TSMConvNeXtBlockLite."""
 
-    def __init__(self, in_ch: int, out_ch: int, decoder_expansion: int):
+    def __init__(self, in_ch: int, out_ch: int, decoder_expansion: int, fold_div: int):
         super().__init__()
         self.proj = nn.Conv2d(in_ch, out_ch, kernel_size=1)
-        self.block = ConvNeXtBlockLite(out_ch, expansion=decoder_expansion)
+        self.block = TSMConvNeXtBlockLite(out_ch, expansion=decoder_expansion, fold_div=fold_div)
 
-    def forward(self, x: th.Tensor, skip: th.Tensor) -> th.Tensor:
+    def forward_folded(self, x: th.Tensor, skip: th.Tensor, T: int) -> th.Tensor:
         y = x + skip
         y = F.interpolate(y, scale_factor=2, mode="bilinear", align_corners=False)
         y = self.proj(y)
-        y = self.block(y)
+        y = self.block.forward_folded(y, T)
         return y
 
+    def forward_stateful(
+        self,
+        x: th.Tensor,
+        skip: th.Tensor,
+        prev_state: Optional[th.Tensor],
+    ) -> Tuple[th.Tensor, th.Tensor]:
+        y = x + skip
+        y = F.interpolate(y, scale_factor=2, mode="bilinear", align_corners=False)
+        y = self.proj(y)
+        y, new_state = self.block.forward_stateful(y, prev_state)
+        return y, new_state
 
-class ConvNeXtConvLSTMUNet(BaseDetector):
-    """4-stage ConvNeXt + ConvLSTM U-Net for end-to-end event-based depth.
 
-    Marks itself for DepthEstimator via ``is_end_to_end_depth=True``.
-    Use ``forward_depth_and_states(x, prev_states)`` for predictions + recurrent state.
-    Recurrent states are a length-4 list of (h_t, c_t) tuples (one per encoder ConvLSTM).
+# ----------------------------------------------------------------------------
+# Backbone
+# ----------------------------------------------------------------------------
+class ConvNeXtTSMUNet(BaseDetector):
+    """4-stage ConvNeXt U-Net with unidirectional TSM in every residual block.
+
+    Forward dispatch by input rank:
+      * 5D ``(B, T, C, H, W)`` → folded; returns ``({...}, None)``,
+        ``predictions["depth_1"].shape == (B, T, 1, H, W)``.
+      * 4D ``(B, C, H, W)``    → stateful; returns ``({...}, new_states)``,
+        ``predictions["depth_1"].shape == (B, 1, H, W)``.
+
+    Recurrent state structure (stateful mode), a dict keyed by stage name; each
+    value is either a list of per-block ``(B, fold, H, W)`` tensors or a single
+    tensor for the one-block decoder stages::
+
+        {
+          "enc0": [t0, t1, ...],  "enc1": [...], "enc2": [...], "enc3": [...],
+          "bot":  [b0, b1, ...],
+          "dec0": t,  "dec1": t,  "dec2": t,  "dec3": t,
+        }
     """
 
     is_end_to_end_depth = True
 
+    # Backwards-compatible alias (config readers / external code may still look
+    # this up by the old name during transition).
     def __init__(self, mdl_config: Dict[str, Any]):
         super().__init__()
         self.in_channels = int(mdl_config["input_channels"])
-        encoder_lstm_type = str(mdl_config.get("encoder_lstm_type", "stand_convlstm"))
-
-        lstm_cfg = mdl_config.get("encoder_lstm", {}) or {}
-        if not isinstance(lstm_cfg, dict):
-            lstm_cfg = {}
-
-        t_raw = mdl_config.get("T_max_chrono_init_encoder", [4, 8, 16, 32])
-        if isinstance(t_raw, (list, tuple)) and len(t_raw) >= 4:
-            t_vals = tuple(t_raw[:4])
-        else:
-            t_vals = (4, 8, 16, 32)
 
         encoder_depths = mdl_config.get("encoder_depths", [2, 2, 3, 3])
         if not (isinstance(encoder_depths, (list, tuple)) and len(encoder_depths) >= 4):
             encoder_depths = [2, 2, 3, 3]
         encoder_depths = [int(v) for v in encoder_depths[:4]]
+        self._encoder_depths = encoder_depths
 
         bottleneck_depth = int(mdl_config.get("bottleneck_depth", 2))
+        self._bottleneck_depth = bottleneck_depth
         convnext_expansion = int(mdl_config.get("convnext_expansion", 4))
         decoder_expansion = int(mdl_config.get("decoder_expansion", 2))
         se_reduction = int(mdl_config.get("se_reduction", 8))
@@ -249,7 +376,10 @@ class ConvNeXtConvLSTMUNet(BaseDetector):
         aspp_rates = tuple(int(v) for v in aspp_rates_cfg)
         aspp_use_global = bool(mdl_config.get("aspp_use_global", True))
 
-        # Channel plan (kept fixed; matches add-skip alignment with decoder).
+        # TSM hyper-params
+        self.fold_div = int(mdl_config.get("tsm_fold_div", 8))
+
+        # Channel plan (kept identical to the previous backbone for skip-add alignment).
         c_stem = 32
         c_e = (64, 128, 256, 512)
         c_d = (256, 128, 64, 32)  # outputs of D0..D3
@@ -260,48 +390,27 @@ class ConvNeXtConvLSTMUNet(BaseDetector):
         self.stem_act = nn.GELU()
 
         # --- Encoder ---
-        self.enc0 = _EncoderStage(
-            in_ch=c_stem, out_ch=c_e[0], n_blocks=encoder_depths[0],
-            convnext_expansion=convnext_expansion, se_reduction=se_reduction,
-            encoder_lstm_type=encoder_lstm_type, lstm_cfg=lstm_cfg,
-            T_max_chrono_init=t_vals[0],
-        )
-        self.enc1 = _EncoderStage(
-            in_ch=c_e[0], out_ch=c_e[1], n_blocks=encoder_depths[1],
-            convnext_expansion=convnext_expansion, se_reduction=se_reduction,
-            encoder_lstm_type=encoder_lstm_type, lstm_cfg=lstm_cfg,
-            T_max_chrono_init=t_vals[1],
-        )
-        self.enc2 = _EncoderStage(
-            in_ch=c_e[1], out_ch=c_e[2], n_blocks=encoder_depths[2],
-            convnext_expansion=convnext_expansion, se_reduction=se_reduction,
-            encoder_lstm_type=encoder_lstm_type, lstm_cfg=lstm_cfg,
-            T_max_chrono_init=t_vals[2],
-        )
-        self.enc3 = _EncoderStage(
-            in_ch=c_e[2], out_ch=c_e[3], n_blocks=encoder_depths[3],
-            convnext_expansion=convnext_expansion, se_reduction=se_reduction,
-            encoder_lstm_type=encoder_lstm_type, lstm_cfg=lstm_cfg,
-            T_max_chrono_init=t_vals[3],
-        )
+        self.enc0 = _EncoderStage(c_stem, c_e[0], encoder_depths[0],
+                                  convnext_expansion, se_reduction, self.fold_div)
+        self.enc1 = _EncoderStage(c_e[0], c_e[1], encoder_depths[1],
+                                  convnext_expansion, se_reduction, self.fold_div)
+        self.enc2 = _EncoderStage(c_e[1], c_e[2], encoder_depths[2],
+                                  convnext_expansion, se_reduction, self.fold_div)
+        self.enc3 = _EncoderStage(c_e[2], c_e[3], encoder_depths[3],
+                                  convnext_expansion, se_reduction, self.fold_div)
 
-        # --- Bottleneck: ASPP + N x ConvNeXtBlock ---
-        self.aspp = ASPP(
-            in_ch=c_e[3], out_ch=c_e[3], rates=aspp_rates, use_global=aspp_use_global,
-        )
-        self.bot_blocks = nn.Sequential(
-            *[ConvNeXtBlock(c_e[3], expansion=convnext_expansion) for _ in range(bottleneck_depth)]
+        # --- Bottleneck: ASPP + N x TSMConvNeXtBlock ---
+        self.aspp = ASPP(in_ch=c_e[3], out_ch=c_e[3], rates=aspp_rates, use_global=aspp_use_global)
+        self.bot_blocks = nn.ModuleList(
+            [TSMConvNeXtBlock(c_e[3], expansion=convnext_expansion, fold_div=self.fold_div)
+             for _ in range(bottleneck_depth)]
         )
 
         # --- Decoder ---
-        # D0: in c_e[3]=512 (after add with e3 skip), upsample, 1x1 -> 256
-        self.dec0 = _DecoderStage(in_ch=c_e[3], out_ch=c_d[0], decoder_expansion=decoder_expansion)
-        # D1: in c_e[2]=256, upsample, 1x1 -> 128
-        self.dec1 = _DecoderStage(in_ch=c_e[2], out_ch=c_d[1], decoder_expansion=decoder_expansion)
-        # D2: in c_e[1]=128, upsample, 1x1 -> 64
-        self.dec2 = _DecoderStage(in_ch=c_e[1], out_ch=c_d[2], decoder_expansion=decoder_expansion)
-        # D3: in c_e[0]=64, upsample, 1x1 -> 32
-        self.dec3 = _DecoderStage(in_ch=c_e[0], out_ch=c_d[3], decoder_expansion=decoder_expansion)
+        self.dec0 = _DecoderStage(c_e[3], c_d[0], decoder_expansion, self.fold_div)
+        self.dec1 = _DecoderStage(c_e[2], c_d[1], decoder_expansion, self.fold_div)
+        self.dec2 = _DecoderStage(c_e[1], c_d[2], decoder_expansion, self.fold_div)
+        self.dec3 = _DecoderStage(c_e[0], c_d[3], decoder_expansion, self.fold_div)
 
         # --- Prediction head ---
         self.pred_conv1 = nn.Conv2d(c_stem, c_stem, kernel_size=3, padding=1)
@@ -309,18 +418,18 @@ class ConvNeXtConvLSTMUNet(BaseDetector):
         self.pred_conv2 = nn.Conv2d(c_stem, 1, kernel_size=1)
 
     def get_stage_dims(self, stages: Tuple[int, ...]):  # noqa: ARG002
-        raise NotImplementedError("ConvNeXtConvLSTMUNet does not expose FPN stages")
+        raise NotImplementedError("ConvNeXtTSMUNet does not expose FPN stages")
 
     def get_strides(self, stages: Tuple[int, ...]):  # noqa: ARG002
-        raise NotImplementedError("ConvNeXtConvLSTMUNet does not expose FPN stages")
+        raise NotImplementedError("ConvNeXtTSMUNet does not expose FPN stages")
 
+    # -- Public API (DepthEstimator only uses forward_depth_and_states) --
     def forward(
         self,
         x: th.Tensor,
         prev_states: Optional[LstmStates] = None,
         token_mask: Optional[th.Tensor] = None,
     ):
-        """Interface shim; DepthEstimator uses ``forward_depth_and_states`` directly."""
         _, states = self.forward_depth_and_states(x, prev_states)
         return {}, states
 
@@ -328,45 +437,101 @@ class ConvNeXtConvLSTMUNet(BaseDetector):
         self,
         x: th.Tensor,
         prev_states: Optional[LstmStates] = None,
-    ) -> Tuple[Dict[str, th.Tensor], LstmStates]:
-        if prev_states is None:
-            prev_list: List[Any] = [None, None, None, None]
-        else:
-            prev_list = list(prev_states)
-            while len(prev_list) < 4:
-                prev_list.append(None)
+    ) -> Tuple[Dict[str, th.Tensor], Optional[Any]]:
+        if x.dim() == 5:
+            return self._forward_folded(x)
+        if x.dim() == 4:
+            return self._forward_stateful(x, prev_states)
+        raise ValueError(
+            f"ConvNeXtTSMUNet expects 4D (online) or 5D (folded) input, got dim={x.dim()}"
+        )
 
-        def _unpack(s):
-            if s is None or len(s) < 2:
-                return None
-            return (s[0], s[1])
+    # ------------------------------------------------------------------
+    # Folded training path
+    # ------------------------------------------------------------------
+    def _forward_folded(self, x: th.Tensor) -> Tuple[Dict[str, th.Tensor], None]:
+        B, T, C, H, W = x.shape
+        # Flatten time into batch for all 2D ops; TSM ops re-fold internally.
+        x_bt = x.reshape(B * T, C, H, W)
 
-        # Stem
+        h0 = self.stem_act(self.stem_norm(self.stem_conv(x_bt)))
+
+        e0 = self.enc0.forward_folded(h0, T)
+        e1 = self.enc1.forward_folded(e0, T)
+        e2 = self.enc2.forward_folded(e1, T)
+        e3 = self.enc3.forward_folded(e2, T)
+
+        b = self.aspp(e3)
+        for blk in self.bot_blocks:
+            b = blk.forward_folded(b, T)
+
+        d0 = self.dec0.forward_folded(b, e3, T)
+        d1 = self.dec1.forward_folded(d0, e2, T)
+        d2 = self.dec2.forward_folded(d1, e1, T)
+        d3 = self.dec3.forward_folded(d2, e0, T)
+
+        x_out = d3 + h0
+        x_out = self.pred_conv1(x_out)
+        x_out = self.pred_act(x_out)
+        x_out = self.pred_conv2(x_out)
+        depth_1 = th.sigmoid(x_out)  # (B*T, 1, H, W)
+
+        depth_1 = depth_1.view(B, T, *depth_1.shape[1:])
+        return {"depth_1": depth_1}, None
+
+    # ------------------------------------------------------------------
+    # Stateful online inference path
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _get(state_dict: Optional[Dict[str, Any]], key: str) -> Any:
+        if state_dict is None:
+            return None
+        return state_dict.get(key)
+
+    def _forward_stateful(
+        self,
+        x: th.Tensor,
+        prev_states: Optional[Any],
+    ) -> Tuple[Dict[str, th.Tensor], Dict[str, Any]]:
+        # Accept either a dict (the canonical new format) or anything falsy.
+        prev: Optional[Dict[str, Any]] = (
+            prev_states if isinstance(prev_states, dict) else None
+        )
+
         h0 = self.stem_act(self.stem_norm(self.stem_conv(x)))
 
-        # Encoder
-        e0_out, state0 = self.enc0(h0, _unpack(prev_list[0]))
-        e1_out, state1 = self.enc1(e0_out, _unpack(prev_list[1]))
-        e2_out, state2 = self.enc2(e1_out, _unpack(prev_list[2]))
-        e3_out, state3 = self.enc3(e2_out, _unpack(prev_list[3]))
+        e0, s_e0 = self.enc0.forward_stateful(h0, self._get(prev, "enc0"))
+        e1, s_e1 = self.enc1.forward_stateful(e0, self._get(prev, "enc1"))
+        e2, s_e2 = self.enc2.forward_stateful(e1, self._get(prev, "enc2"))
+        e3, s_e3 = self.enc3.forward_stateful(e2, self._get(prev, "enc3"))
 
-        # Bottleneck
-        b = self.aspp(e3_out)
-        b = self.bot_blocks(b)
+        b = self.aspp(e3)
+        prev_bot = self._get(prev, "bot")
+        s_bot: List[th.Tensor] = []
+        for i, blk in enumerate(self.bot_blocks):
+            ps = prev_bot[i] if prev_bot is not None and i < len(prev_bot) else None
+            b, ns = blk.forward_stateful(b, ps)
+            s_bot.append(ns)
 
-        # Decoder (add skip -> upsample -> 1x1 -> ConvNeXt-lite)
-        d0 = self.dec0(b, e3_out)         # -> 32x42, 256
-        d1 = self.dec1(d0, e2_out)        # -> 64x84, 128
-        d2 = self.dec2(d1, e1_out)        # -> 128x168, 64
-        d3 = self.dec3(d2, e0_out)        # -> 256x336, 32
+        d0, s_d0 = self.dec0.forward_stateful(b, e3, self._get(prev, "dec0"))
+        d1, s_d1 = self.dec1.forward_stateful(d0, e2, self._get(prev, "dec1"))
+        d2, s_d2 = self.dec2.forward_stateful(d1, e1, self._get(prev, "dec2"))
+        d3, s_d3 = self.dec3.forward_stateful(d2, e0, self._get(prev, "dec3"))
 
-        # Prediction (skip-add stem)
         x_out = d3 + h0
         x_out = self.pred_conv1(x_out)
         x_out = self.pred_act(x_out)
         x_out = self.pred_conv2(x_out)
         depth_1 = th.sigmoid(x_out)
 
-        predictions = {"depth_1": depth_1}
-        new_states = (state0, state1, state2, state3)
-        return predictions, new_states
+        new_states: Dict[str, Any] = {
+            "enc0": s_e0, "enc1": s_e1, "enc2": s_e2, "enc3": s_e3,
+            "bot": s_bot,
+            "dec0": s_d0, "dec1": s_d1, "dec2": s_d2, "dec3": s_d3,
+        }
+        return {"depth_1": depth_1}, new_states
+
+
+# Backwards-compatible alias so older configs still using the old name keep
+# working without touching the registry.
+ConvNeXtConvLSTMUNet = ConvNeXtTSMUNet

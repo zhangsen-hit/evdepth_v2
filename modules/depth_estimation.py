@@ -197,18 +197,17 @@ class Module(pl.LightningModule):
         batch = merge_mixed_batches(batch)
         data = self.get_data_from_batch(batch)
         worker_id = self.get_worker_id_from_batch(batch)
-        
+        _ = worker_id  # folded training path has no per-worker recurrent state
+
         mode = "train"
         self.started_training = True
         step = self.trainer.global_step
         ev_tensor_sequence = data[DataType.EV_REPR]
         depth_gt_sequence = data[DataType.DEPTH]  # Ground truth depth in log space
         depth_mask_sequence = data.get(DataType.DEPTH_MASK, None)  # Valid depth mask
-        is_first_sample = data[DataType.IS_FIRST_SAMPLE]
-        token_mask_sequence = data.get(DataType.TOKEN_MASK, None)
-        
-        self.train_rnn_states.reset(worker_id=worker_id, indices_or_bool_tensor=is_first_sample)
-        
+        _ = data[DataType.IS_FIRST_SAMPLE]  # 训练用 random sampling，每个 batch 都是 t=0 起点
+        _ = data.get(DataType.TOKEN_MASK, None)  # TSM backbone 不需要 token_mask
+
         sequence_len = len(ev_tensor_sequence)
         assert sequence_len > 0
         batch_size = ev_tensor_sequence[0].shape[0]
@@ -216,81 +215,53 @@ class Module(pl.LightningModule):
             self.train_batch_size = batch_size
         else:
             assert self.train_batch_size == batch_size
-        
-        prev_states = self.train_rnn_states.get_states(worker_id=worker_id)
-        
-        total_loss = 0.0
-        losses_dict = {}
-        num_valid_frames = 0
-        
-        # Process sequence
-        viz_depth_preds = []
-        viz_depth_gts = []
-        viz_ev_reprs = []
+
+        # --- Stack the whole sequence into 5D (B, T, C, H, W) for folded TSM ---
+        ev_per_t: List[th.Tensor] = []
+        gt_per_t: List[th.Tensor] = []
+        mask_per_t: List[th.Tensor] = []
         for tidx in range(sequence_len):
-            ev_tensors = ev_tensor_sequence[tidx]
-            ev_tensors = ev_tensors.to(dtype=self.dtype)
-            ev_tensors = self.input_padder.pad_tensor_ev_repr(ev_tensors)
-            
-            if token_mask_sequence is not None:
-                token_masks = self.input_padder.pad_token_mask(token_mask=token_mask_sequence[tidx])
-            else:
-                token_masks = None
-            
+            ev_t = ev_tensor_sequence[tidx].to(dtype=self.dtype)
+            ev_t = self.input_padder.pad_tensor_ev_repr(ev_t)
+            ev_per_t.append(ev_t)
+
             if self.train_hw is None:
-                self.train_hw = tuple(ev_tensors.shape[-2:])
+                self.train_hw = tuple(ev_t.shape[-2:])
             else:
-                assert self.train_hw == ev_tensors.shape[-2:]
-            
-            # Get depth ground truth
-            depth_gt = depth_gt_sequence[tidx].to(dtype=self.dtype)
-            depth_gt = self.input_padder.pad_tensor_ev_repr(depth_gt)  # Pad to same size
-            # B 方案：GT 目标从 log(depth) -> norm_log，让 loss 直接在 norm_log 上计算
-            depth_gt_norm_log = self.log_depth_to_norm_log_depth(depth_gt)
-            
-            # Get depth mask
+                assert self.train_hw == ev_t.shape[-2:]
+
+            d_t = depth_gt_sequence[tidx].to(dtype=self.dtype)
+            d_t = self.input_padder.pad_tensor_ev_repr(d_t)
+            d_t = self.log_depth_to_norm_log_depth(d_t)
+            gt_per_t.append(d_t)
+
             if depth_mask_sequence is not None:
-                depth_mask = depth_mask_sequence[tidx]
-                depth_mask = self.input_padder.pad_tensor_ev_repr(depth_mask)
-            else:
-                depth_mask = None
-            
-            # Forward pass
-            predictions, losses, prev_states = self.mdl(
-                x=ev_tensors,
-                previous_states=prev_states,
-                retrieve_depth=True,
-                targets=depth_gt_norm_log,
-                masks=depth_mask,
-                token_mask=token_masks
-            )
-            
-            if losses is not None:
-                total_loss += losses['loss']
-                num_valid_frames += 1
-                
-                # Accumulate losses for logging
-                for k, v in losses.items():
-                    if k not in losses_dict:
-                        losses_dict[k] = 0.0
-                    losses_dict[k] += v
-        
-        self.train_rnn_states.save_states_and_detach(worker_id=worker_id, states=prev_states)
-        
-        # Average losses over sequence
-        if num_valid_frames > 0:
-            total_loss = total_loss / num_valid_frames
-            for k in losses_dict:
-                losses_dict[k] = losses_dict[k] / num_valid_frames
-        
-        # Use last frame for visualization and evaluation
-        depth_pred_viz = _finest_depth_pred(predictions)
-        depth_gt_viz_log = depth_gt_sequence[-1].to(dtype=self.dtype)
-        depth_gt_viz_log = self.input_padder.pad_tensor_ev_repr(depth_gt_viz_log)
-        depth_gt_viz = self.log_depth_to_norm_log_depth(depth_gt_viz_log)
-        mask_viz = depth_mask_sequence[-1] if depth_mask_sequence is not None else None
-        if mask_viz is not None:
-            mask_viz = self.input_padder.pad_tensor_ev_repr(mask_viz)
+                m_t = depth_mask_sequence[tidx]
+                m_t = self.input_padder.pad_tensor_ev_repr(m_t)
+                mask_per_t.append(m_t)
+
+        ev_5d = th.stack(ev_per_t, dim=1)        # (B, T, C, H, W)
+        gt_5d = th.stack(gt_per_t, dim=1)        # (B, T, 1, H, W)
+        mask_5d = th.stack(mask_per_t, dim=1) if len(mask_per_t) > 0 else None
+
+        # Single folded forward; loss is averaged over the full B*T valid pixel set.
+        predictions, losses, _ = self.mdl(
+            x=ev_5d,
+            previous_states=None,
+            retrieve_depth=True,
+            targets=gt_5d,
+            masks=mask_5d,
+            token_mask=None,
+        )
+
+        losses_dict = {k: v for k, v in losses.items()} if losses is not None else {}
+        total_loss = losses_dict.get('loss', ev_5d.new_zeros(()))
+
+        # Use last frame for visualization and evaluation; predictions are 5D in folded mode.
+        depth_pred_full = _finest_depth_pred(predictions)  # (B, T, 1, H, W)
+        depth_pred_viz = depth_pred_full[:, -1]            # (B, 1, H, W)
+        depth_gt_viz = gt_5d[:, -1]                        # (B, 1, H, W)
+        mask_viz = mask_5d[:, -1] if mask_5d is not None else None
         # Input resolution (same as ev_repr) for consistent viz size
         input_hw = tuple(ev_tensor_sequence[-1].shape[-2:])
         # Align GT and mask to prediction resolution for evaluator only (do not overwrite depth_gt_viz)

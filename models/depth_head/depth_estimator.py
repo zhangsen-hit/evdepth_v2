@@ -189,9 +189,28 @@ class DepthEstimator(th.nn.Module):
                 assert targets is None
                 return None, None, states
             if targets is not None:
+                # 5D folded path: predictions["depth_*"] shape is (B, T, 1, H, W)
+                # and targets/masks come in matching 5D form. Flatten time into
+                # batch only for loss computation; restore 5D for the caller.
+                is_folded = x.dim() == 5
+                if is_folded:
+                    B, T = x.shape[0], x.shape[1]
+                    preds_flat = {
+                        k: v.reshape(B * T, *v.shape[2:])
+                        for k, v in predictions.items()
+                    }
+                    targets_flat = targets.reshape(B * T, *targets.shape[2:])
+                    masks_flat = (
+                        masks.reshape(B * T, *masks.shape[2:])
+                        if masks is not None else None
+                    )
+                else:
+                    preds_flat = predictions
+                    targets_flat = targets
+                    masks_flat = masks
                 with CudaTimer(device=x.device, timer_name="Depth Loss"):
                     _, losses_dict = self.loss_fn(
-                        predictions, targets, masks, None
+                        preds_flat, targets_flat, masks_flat, None
                     )
                 losses = losses_dict
             return predictions, losses, states
