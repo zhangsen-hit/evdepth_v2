@@ -383,14 +383,28 @@ class ConvNeXtTSMUNet(BaseDetector):
         # TSM hyper-params
         self.fold_div = int(mdl_config.get("tsm_fold_div", 8))
 
-        # Channel plan. ~5.8M rebalanced cut: top stage capped at 256 (was 512),
-        # decoder widened so dec0 runs at 256 with no channel squeeze.
-        # Skip-add alignment requires c_d == (c_e[2], c_e[1], c_e[0], c_stem),
-        # so c_d[0] must be 256 (== c_e[2]); dec0's 1x1 proj is then 256->256
-        # (still present, just no longer reduces channels).
-        c_stem = 32
-        c_e = (64, 128, 256, 256)
-        c_d = (256, 128, 64, 32)  # outputs of D0..D3
+        # Base channel plan (width_mult == 1.0): ~5.8M rebalanced layout, top
+        # stage capped at 256 (was 512), decoder widened so dec0 runs at 256
+        # with no channel squeeze.
+        width_mult = float(mdl_config.get("width_mult", 1.0))
+
+        def _round_ch(base: float, divisor: int = 8) -> int:
+            # Scale by width_mult, then snap to a multiple of `divisor` so SE
+            # (reduction) and TSM (fold_div) /8 splits stay clean. Never below
+            # `divisor`; avoid rounding down >10% (MobileNet-style). At
+            # width_mult == 1.0 this returns the base value unchanged.
+            v = base * width_mult
+            new_v = max(divisor, int(v + divisor / 2) // divisor * divisor)
+            if new_v < 0.9 * v:
+                new_v += divisor
+            return int(new_v)
+
+        c_stem = _round_ch(32)
+        c_e = tuple(_round_ch(c) for c in (64, 128, 256, 256))
+        # Skip-add alignment requires c_d == (c_e[2], c_e[1], c_e[0], c_stem);
+        # derive it so any width_mult / rounding stays consistent. c_d[0] == c_e[2]
+        # keeps dec0's 1x1 proj a no-channel-change projection.
+        c_d = (c_e[2], c_e[1], c_e[0], c_stem)  # outputs of D0..D3
 
         # --- Stem: Conv 7x7 stride1 -> LN -> GELU ---
         self.stem_conv = nn.Conv2d(self.in_channels, c_stem, kernel_size=7, stride=1, padding=3)

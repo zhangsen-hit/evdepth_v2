@@ -108,6 +108,9 @@ model:
     # 若仍想对全分辨率推理，请把 in_res_hw 改回 [256, 336]，模型为全卷积无需重训。
     in_res_hw: [256, 336]
     use_batchnorm: false
+    # 全局宽度乘数：网络所有通道 = 基准通道 × width_mult，再 snap 到 8 的倍数
+    # （width_mult=1.0 即基准 ~5.8M 配置；0.7 进一步缩容抗过拟合）
+    width_mult: 0.7
     # ConvNeXt + ASPP + SE 超参；TSM 替换原 ConvLSTM 完成时序建模
     encoder_depths: [2, 2, 2, 2]
     bottleneck_depth: 1
