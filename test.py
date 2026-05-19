@@ -114,7 +114,7 @@ def main():
     )
     parser.add_argument("--config", type=str, default="config_liosam.yaml")
     parser.add_argument("--dataset_root", type=str, default="/home/zs/Research3/dataset")
-    parser.add_argument("--scenes", type=str, nargs="+", default=["22", "23"])
+    parser.add_argument("--scenes", type=str, nargs="+", default=["03", "13"])
     parser.add_argument(
         "--output",
         type=str,

@@ -78,8 +78,14 @@ def _depth_to_colormap(
     return out
 
 
-def _ev_repr_to_img_white(x: np.ndarray, use_last_k_bins: int = 2) -> np.ndarray:
-    """事件张量可视化，红=正极性、蓝=负极性，无事件处为白色背景。"""
+def _ev_repr_to_img_white(
+    x: np.ndarray, use_last_k_bins: int = 2, count_vmax: float = 2.0
+) -> np.ndarray:
+    """事件计数可视化，红=正极性、蓝=负极性，无事件处为白色背景。
+
+    输入为归一化前的原始事件计数。强度按固定线性比例 clip(|count| / count_vmax, 0, 1)
+    映射：不做 log1p、不做逐帧全图 min-max，避免单事件被压成接近白底。
+    """
     ch, ht, wd = x.shape[-3:]
     assert ch > 1 and ch % 2 == 0
     ev = rearrange(x, "(posneg C) H W -> posneg C H W", posneg=2)
@@ -88,14 +94,9 @@ def _ev_repr_to_img_white(x: np.ndarray, use_last_k_bins: int = 2) -> np.ndarray
     img_neg = np.asarray(reduce(ev[0, sel], "C H W -> H W", "sum"), dtype=np.float32)
     img_pos = np.asarray(reduce(ev[1, sel], "C H W -> H W", "sum"), dtype=np.float32)
 
-    def _norm_log_minmax(v: np.ndarray, eps: float = 1e-8) -> np.ndarray:
-        v = np.log1p(np.abs(v)).astype(np.float32)
-        v_min = float(v.min())
-        v_max = float(v.max())
-        return np.clip((v - v_min) / (v_max - v_min + eps), 0.0, 1.0).astype(np.float32)
-
-    r = _norm_log_minmax(img_pos)
-    b = _norm_log_minmax(img_neg)
+    vmax = max(float(count_vmax), 1e-6)
+    r = np.clip(np.abs(img_pos) / vmax, 0.0, 1.0).astype(np.float32)
+    b = np.clip(np.abs(img_neg) / vmax, 0.0, 1.0).astype(np.float32)
 
     img = np.ones((ht, wd, 3), dtype=np.float32)
     img[..., 0] -= b
@@ -117,10 +118,11 @@ def _preprocess_npz(
     normalize_events: bool,
     min_depth: float,
     max_depth: float,
-) -> Tuple[torch.Tensor, np.ndarray, np.ndarray]:
+) -> Tuple[torch.Tensor, torch.Tensor, np.ndarray, np.ndarray]:
     """
     返回:
-        ev_t: (C, H, W) float32 - 已归一化、已 center_crop 的事件张量
+        ev_t: (C, H, W) float32 - 已归一化、已 center_crop 的事件张量（网络输入）
+        ev_raw_t: (C, H, W) float32 - 归一化前、已 center_crop 的原始事件计数（仅可视化）
         gt_depth_m: (H, W) float32 - 真值深度，米；inf/超界处填 max_depth
         valid_mask: (H, W) bool - 真实有效像素 mask
     """
@@ -132,6 +134,7 @@ def _preprocess_npz(
         ev_t = ev_t.unsqueeze(0)
     ch, cw = center_crop_hw
     ev_t = center_crop_tensor_2d(ev_t, ch, cw)
+    ev_raw_t = ev_t.clone()  # 归一化前的原始计数，仅供可视化，不进网络
     if normalize_events:
         ev_t = normalize_events_nonzero_channels(ev_t)
 
@@ -158,7 +161,7 @@ def _preprocess_npz(
             mask_t = mask_t.unsqueeze(0)
     mask_t = center_crop_tensor_2d(mask_t, ch, cw)
 
-    return ev_t, depth_t[0].cpu().numpy(), mask_t[0].cpu().numpy()
+    return ev_t, ev_raw_t, depth_t[0].cpu().numpy(), mask_t[0].cpu().numpy()
 
 
 # --------------------------------------------------------------------------- #
@@ -169,7 +172,7 @@ def main():
     parser.add_argument(
         "--ckpt",
         type=str,
-        default="/home/zs/Research3/evdepth/EventDepth/629p50pn/checkpoints/epoch=022-step=38295-val_rmse=6.70.ckpt",
+        default="/home/zs/Research3/evdepth (another copy)/EventDepth/o5p6uo6h/checkpoints/epoch=023-step=39720-val_rmse=6.69.ckpt",
     )
     parser.add_argument("--config", type=str, default="config_liosam.yaml")
     parser.add_argument("--dataset_root", type=str, default="/home/zs/Research3/dataset")
@@ -279,7 +282,7 @@ def main():
                         prev_states = None
                 prev_ts = ts
 
-                ev_t, gt_depth_m, valid_mask = _preprocess_npz(
+                ev_t, ev_raw_t, gt_depth_m, valid_mask = _preprocess_npz(
                     npz_path=scene_path / fname,
                     ev_key=ev_key,
                     depth_key=depth_key,
@@ -311,7 +314,7 @@ def main():
                 stem = f"{frame_id:06d}"
                 np.save(out_pred_dir / f"{stem}.npy", pred_depth_m)
 
-                ev_img = _ev_repr_to_img_white(ev_t.cpu().numpy())
+                ev_img = _ev_repr_to_img_white(ev_raw_t.cpu().numpy())
                 pred_mask_img = _depth_to_colormap(
                     pred_depth_m, vmin=min_depth, vmax=max_depth, mask=valid_mask
                 )
