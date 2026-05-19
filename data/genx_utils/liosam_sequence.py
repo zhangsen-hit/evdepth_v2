@@ -157,17 +157,21 @@ def find_contiguous_runs(
 def build_sequence_windows(
     runs: List[List[int]],
     sequence_length: int,
+    stride: Optional[int] = None,
 ) -> List[Tuple[int, int, List[int]]]:
     """
-    将每个 run 切分为长度为 sequence_length 的窗口（不重叠）。
+    将每个 run 切分为长度为 sequence_length 的窗口。
+    相邻窗口起点间隔为 stride（None 时取 sequence_length，即原非重叠行为；
+    stride < sequence_length 时允许重叠）。
     返回 [(run_idx, start_in_run, end_in_run), ...]，其中每个 (start,end) 对应
     run 内 indices[start:end]，长度为 sequence_length。
     若某 run 长度不足 sequence_length，则跳过该 run。
     """
+    step = sequence_length if stride is None else int(stride)
     windows = []
     for run_idx, run in enumerate(runs):
         n = len(run)
-        for start in range(0, n - sequence_length + 1, sequence_length):
+        for start in range(0, n - sequence_length + 1, step):
             end = start + sequence_length
             windows.append((run_idx, start, end, run[start:end]))
     return windows
@@ -406,8 +410,17 @@ def _extract_common_config(dataset_config: Dict[str, Any]) -> Dict[str, Any]:
     chw = dataset_config.get("center_crop_hw", None)
     if chw is not None:
         chw = tuple(int(x) for x in chw)
+    sequence_length = int(dataset_config["sequence_length"])
+    # 窗口起始间隔：未配置 / null / 字面量 "None" 时回退到 sequence_length（原非重叠行为）。
+    raw_stride = dataset_config.get("sample_stride", None)
+    if raw_stride is None or str(raw_stride).strip().lower() == "none":
+        sample_stride = sequence_length
+    else:
+        sample_stride = int(raw_stride)
+    assert sample_stride >= 1, f"sample_stride must be >= 1, got {sample_stride}"
     return dict(
-        sequence_length=dataset_config["sequence_length"],
+        sequence_length=sequence_length,
+        sample_stride=sample_stride,
         min_dt=dataset_config.get("frame_interval_sec", 0.005) - dataset_config.get("max_interval_deviation_sec", 0.003),
         max_dt=dataset_config.get("frame_interval_sec", 0.005) + dataset_config.get("max_interval_deviation_sec", 0.003),
         ev_key=dataset_config.get("ev_key", DEFAULT_EV_KEY),
@@ -453,9 +466,12 @@ def _build_windows_for_scene(
     sequence_length: int,
     min_dt: float,
     max_dt: float,
+    stride: int,
 ) -> List[SceneWindow]:
     """
     对单个场景目录构建所有 sequence windows。
+    窗口长度为 sequence_length，相邻窗口起点间隔为 stride（stride < sequence_length
+    时允许重叠；stride == sequence_length 时即原非重叠行为）。
     返回 [(scene_path, entries, window_indices), ...] 列表。
     """
     entries = load_liosam_index(scene_path)
@@ -465,7 +481,7 @@ def _build_windows_for_scene(
     scene_windows: List[SceneWindow] = []
     for run in runs:
         n = len(run)
-        for start in range(0, n - sequence_length + 1, sequence_length):
+        for start in range(0, n - sequence_length + 1, stride):
             end = start + sequence_length
             scene_windows.append((scene_path, entries, run[start:end]))
     return scene_windows
@@ -551,14 +567,14 @@ def build_liosam_sequences(
         for scene_name in train_scenes:
             scene_path = path / str(scene_name)
             assert scene_path.is_dir(), f"Train scene directory not found: {scene_path}"
-            sw = _build_windows_for_scene(scene_path, cfg["sequence_length"], cfg["min_dt"], cfg["max_dt"])
+            sw = _build_windows_for_scene(scene_path, cfg["sequence_length"], cfg["min_dt"], cfg["max_dt"], cfg["sample_stride"])
             print(f'[liosam] Scene {scene_name}: {len(sw)} windows -> TRAIN')
             train_windows.extend(sw)
 
         for scene_name in val_scenes:
             scene_path = path / str(scene_name)
             assert scene_path.is_dir(), f"Val scene directory not found: {scene_path}"
-            sw = _build_windows_for_scene(scene_path, cfg["sequence_length"], cfg["min_dt"], cfg["max_dt"])
+            sw = _build_windows_for_scene(scene_path, cfg["sequence_length"], cfg["min_dt"], cfg["max_dt"], cfg["sample_stride"])
             print(f'[liosam] Scene {scene_name}: {len(sw)} windows -> VAL')
             val_windows.extend(sw)
 
@@ -566,7 +582,7 @@ def build_liosam_sequences(
 
     else:
         # ---------- 单场景回退（向后兼容） ----------
-        all_windows = _build_windows_for_scene(path, cfg["sequence_length"], cfg["min_dt"], cfg["max_dt"])
+        all_windows = _build_windows_for_scene(path, cfg["sequence_length"], cfg["min_dt"], cfg["max_dt"], cfg["sample_stride"])
         if not all_windows:
             return [], [], [], []
         n = len(all_windows)

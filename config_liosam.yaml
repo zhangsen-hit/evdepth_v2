@@ -14,8 +14,14 @@ dataset:
   path: /home/zs/Research3/dataset/
   
   # 序列长度（可调）。12GB 显存建议 24；显存充足可改为 50 或 200
-  sequence_length: 6
-  
+  sequence_length: 14
+
+  # 窗口起始间隔（采样步长）：相邻序列起点之间固定相差 sample_stride 帧，
+  # 与 sequence_length 解耦。固定为 6 后，无论 sequence_length 多大，序列总数
+  # 近似不变（允许窗口重叠），从而在研究更长序列时排除“样本量”这一混淆变量。
+  # 未设置或为 None 时回退到 sequence_length（即原非重叠行为，完全向后兼容）。
+  sample_stride: 6
+
   # 时间连续性：正常间隔约 5ms，允许 3ms 以内偏差 → [2ms, 8ms]
   frame_interval_sec: 0.005
   max_interval_deviation_sec: 0.003
@@ -161,12 +167,12 @@ training:
   max_epochs: 1000
   max_steps: 140000
   learning_rate: 0.0005
-  weight_decay: 0.01
+  weight_decay: 0.02
   gradient_clip_val: 1.0
   limit_train_batches: 1.0
   
   lr_scheduler:
-    use: False
+    use: True
     total_steps: 140000
     pct_start: 0.2
     div_factor: 25
