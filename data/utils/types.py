@@ -28,6 +28,7 @@ class DatasetType(Enum):
     VIRTUAL = auto()  # Synthetic/Virtual dataset for testing
     DSEC = auto()     # DSEC dataset for depth estimation
     LIOSAM = auto()   # LiOSAM odometry2 depth_dataset (index.txt + npz per frame)
+    CLIP_DEPTH = auto()  # Clip-based event/depth dataset (split/scene/clip/*.npy)
 
 
 class DatasetMode(Enum):

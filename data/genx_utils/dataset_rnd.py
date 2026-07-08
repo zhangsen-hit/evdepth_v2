@@ -11,6 +11,7 @@ from tqdm import tqdm
 from data.genx_utils.labels import SparselyBatchedObjectLabels
 from data.genx_utils.sequence_rnd import SequenceForRandomAccess
 from data.genx_utils.liosam_sequence import build_liosam_sequences, LiosamSequenceDataset
+from data.genx_utils.clip_dataset import build_clip_dataset
 from data.utils.augmentor import RandomSpatialAugmentorGenX
 from data.utils.types import DatasetMode, LoaderDataDictGenX, DatasetType, DataType
 
@@ -149,6 +150,10 @@ def build_random_access_dataset(dataset_mode: DatasetMode, dataset_config: Dict[
         seq_datasets = [LiosamSequenceDataset(seq) for seq in rnd_list]
         print(f'[liosam] random access {dataset_mode.name}: {len(seq_datasets)} sequences')
         return CustomConcatDataset(seq_datasets)
+
+    if dataset_name == 'clip_depth':
+        clip_dataset = build_clip_dataset(dataset_mode=dataset_mode, dataset_config=dataset_config)
+        return CustomConcatDataset([clip_dataset])
 
     mode2str = {DatasetMode.TRAIN: 'train',
                 DatasetMode.VALIDATION: 'val',

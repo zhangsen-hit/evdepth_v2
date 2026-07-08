@@ -7,6 +7,7 @@ from tqdm import tqdm
 
 from data.genx_utils.sequence_for_streaming import SequenceForIter, RandAugmentIterDataPipe
 from data.genx_utils.liosam_sequence import build_liosam_sequences
+from data.genx_utils.clip_dataset import build_clip_datapipes
 from data.utils.stream_concat_datapipe import ConcatStreamingDataPipe
 from data.utils.stream_sharded_datapipe import ShardedStreamingDataPipe
 from data.utils.types import DatasetMode, DatasetType
@@ -31,6 +32,8 @@ def build_streaming_dataset(dataset_mode: DatasetMode, dataset_config: Dict[str,
                 'Check index.txt and that enough contiguous 5ms±3ms frames exist for sequence_length.'
             )
         print(f'[liosam] streaming {dataset_mode.name}: {len(datapipes)} sequences')
+    elif dataset_name == 'clip_depth':
+        datapipes = build_clip_datapipes(dataset_mode=dataset_mode, dataset_config=dataset_config)
     else:
         mode2str = {DatasetMode.TRAIN: 'train',
                     DatasetMode.VALIDATION: 'val',

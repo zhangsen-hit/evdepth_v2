@@ -1,6 +1,6 @@
-WANDB_MODE=offline python train.py \
-  --config config_liosam.yaml \
-  --gpus 1,2,3,4,5,6 \
-  --batch_size 2 \
+PYTORCH_ALLOC_CONF=expandable_segments:True WANDB_MODE=offline python train.py \
+  --config config_dataset2.yaml \
+  --gpus 0 \
+  --batch_size 1 \
   --lr 2e-4 \
   # --max_epochs 200

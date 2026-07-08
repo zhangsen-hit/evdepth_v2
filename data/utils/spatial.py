@@ -6,12 +6,14 @@ _type_2_hw = {
     DatasetType.VIRTUAL: (480, 640),  # Virtual/Synthetic dataset
     DatasetType.DSEC: (480, 640),     # DSEC monocular event camera
     DatasetType.LIOSAM: (260, 346),   # LiOSAM odometry2 event tensor 2*260*346
+    DatasetType.CLIP_DEPTH: (260, 346),
 }
 
 _str_2_type = {
     'virtual': DatasetType.VIRTUAL,
     'dsec': DatasetType.DSEC,
     'liosam': DatasetType.LIOSAM,
+    'clip_depth': DatasetType.CLIP_DEPTH,
 }
 
 
